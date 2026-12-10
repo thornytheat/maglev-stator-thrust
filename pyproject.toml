@@ -1,0 +1,14 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "maglev-stator-thrust"
+version = "0.1.0"
+description = "Order-invariant micro-batch stator thrust aggregation and airgap electromagnetic alignment for long-stator maglev propulsion"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

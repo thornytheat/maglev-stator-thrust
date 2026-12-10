@@ -1,0 +1,8 @@
+services:
+  app:
+    build: .
+    ports:
+      - "18433:8080"
+    environment:
+      - PYTHONPATH=/app/src
+    restart: unless-stopped
