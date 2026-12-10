@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import statistics
-from typing import Mapping, Sequence
+from typing import Iterable, Mapping, Sequence
 
 from ..stator_seg_reduce.contracts import ReducedSectorThrust
 from .contracts import (
@@ -22,6 +22,7 @@ class EddyDriftFence:
         self,
         config: DriftFenceConfig | None = None,
         active_version: int = 1,
+        revoked_versions: Iterable[int] | None = None,
     ) -> None:
         self._config = config or DriftFenceConfig()
         if self._config.score_temperature <= 0.0:
@@ -29,7 +30,8 @@ class EddyDriftFence:
         if self._config.z_quarantine_threshold <= self._config.z_attenuate_threshold:
             raise ValueError("z_quarantine_threshold must exceed z_attenuate_threshold")
         self._active_version = active_version
-        self._revoked_versions: set[int] = set()
+        self._revoked_versions: set[int] = {int(v) for v in revoked_versions} if revoked_versions else set()
+        self._revoked_versions.discard(self._active_version)
 
     @property
     def config(self) -> DriftFenceConfig:

@@ -197,12 +197,19 @@ class ThrustGradientAccumulator:
         weights: tuple[float, float, float, float],
         bias: float,
         accumulated_samples: int = 0,
+        effective_lr: float | None = None,
+        last_grad_norm: float | None = None,
+        clipped_steps: int | None = None,
     ) -> ThrustModelState:
         """Reset parameters and discard any in-flight pending micro-batch gradients."""
         self._state = ThrustModelState(
             control_version,
             (float(weights[0]), float(weights[1]), float(weights[2]), float(weights[3])),
-            float(bias), accumulated_samples, self._config.base_lr, 0.0, 0,
+            float(bias),
+            int(accumulated_samples),
+            self._config.base_lr if effective_lr is None else float(effective_lr),
+            0.0 if last_grad_norm is None else float(last_grad_norm),
+            0 if clipped_steps is None else int(clipped_steps),
         )
         self._pending = self.empty_buffer(control_version)
         return self._state

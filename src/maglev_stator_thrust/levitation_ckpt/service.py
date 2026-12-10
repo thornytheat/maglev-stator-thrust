@@ -92,6 +92,13 @@ class LevitationCheckpointStore:
             row = self._conn.execute("SELECT * FROM levitation_versions WHERE version = ?", (version,)).fetchone()
             return self._row_to_checkpoint(row) if row is not None else None
 
+    def get_checkpoint_by_key(self, batch_key: str) -> CheckpointRecord | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM levitation_versions WHERE batch_key = ?", (batch_key,)
+            ).fetchone()
+            return self._row_to_checkpoint(row) if row is not None else None
+
     def list_checkpoints(self) -> tuple[CheckpointRecord, ...]:
         with self._lock:
             rows = self._conn.execute("SELECT * FROM levitation_versions ORDER BY version ASC").fetchall()
@@ -165,10 +172,23 @@ class LevitationCheckpointStore:
                         "committed", digest, int(time.time() * 1000),
                     ),
                 )
-                for sec in reduced_sectors:
+                # Segment rows cover the union of accounted sectors and as-reported claim
+                # payloads. Claim-only sectors (every reading already accounted elsewhere)
+                # persist with zero accounted count so a later retraction can resurrect
+                # their claims deterministically.
+                reduced_by_sector = {sec.sector_id: sec for sec in reduced_sectors}
+                for sector_id in sorted(set(reduced_by_sector) | set(sector_payloads)):
+                    sec = reduced_by_sector.get(sector_id)
                     self._conn.execute(
                         "INSERT INTO segment_batches VALUES (?, ?, ?, ?, ?, 0, ?)",
-                        (batch_key, sec.sector_id, next_ver, sec.active_count, sec.exact_thrust_ratio, sector_payloads.get(sec.sector_id, "[]")),
+                        (
+                            batch_key,
+                            sector_id,
+                            next_ver,
+                            sec.active_count if sec is not None else 0,
+                            sec.exact_thrust_ratio if sec is not None else "0",
+                            sector_payloads.get(sector_id, "[]"),
+                        ),
                     )
                 for dec in drift_decisions:
                     if dec.action in {"quarantine", "attenuate"}:
@@ -184,7 +204,11 @@ class LevitationCheckpointStore:
                 raise
 
     def mark_segment_retracted(self, batch_key: str, sector_id: str) -> SegmentBatchRecord:
-        """Flag a previously committed sector batch as retracted inside BEGIN IMMEDIATE."""
+        """Flag a previously committed sector batch as retracted inside BEGIN IMMEDIATE.
+
+        Eddy holds published for the retracted sector at its commit version are removed
+        in the same transaction so queries no longer report alarms for withdrawn reports.
+        """
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -198,11 +222,52 @@ class LevitationCheckpointStore:
                     "UPDATE segment_batches SET retracted = 1 WHERE batch_key = ? AND sector_id = ?",
                     (batch_key, sector_id),
                 )
+                self._conn.execute(
+                    "DELETE FROM eddy_holds WHERE version = ? AND sector_id = ?",
+                    (int(row["version"]), sector_id),
+                )
                 self._conn.execute("COMMIT")
                 return SegmentBatchRecord(
                     str(row["batch_key"]), int(row["version"]), str(row["sector_id"]),
                     int(row["reading_count"]), str(row["exact_thrust_ratio"]), True, str(row["payload_json"]),
                 )
+            except Exception:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+
+    def republish_committed_states(
+        self,
+        version_states: Sequence[tuple],
+        segment_states: Sequence[tuple],
+    ) -> None:
+        """Republish corrected committed views after a retraction replay.
+
+        version_states: (version, weights, bias, total_thrust_n, active_count) rows.
+        segment_states: (batch_key, sector_id, reading_count, exact_thrust_ratio) rows.
+        Only committed versions and non-retracted segments are updated, so the ledger
+        reflects the authoritative state as if only the surviving reports existed.
+        """
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                for version, weights, bias, total_thrust, active_count in version_states:
+                    self._conn.execute(
+                        "UPDATE levitation_versions SET weights_json = ?, bias = ?, "
+                        "total_thrust_n = ?, active_count = ? "
+                        "WHERE version = ? AND status = 'committed'",
+                        (
+                            json.dumps([float(w) for w in weights]), float(bias),
+                            float(total_thrust), int(active_count), int(version),
+                        ),
+                    )
+                for batch_key, sector_id, reading_count, exact_ratio in segment_states:
+                    self._conn.execute(
+                        "UPDATE segment_batches SET reading_count = ?, exact_thrust_ratio = ? "
+                        "WHERE batch_key = ? AND sector_id = ? AND retracted = 0",
+                        (int(reading_count), str(exact_ratio), batch_key, sector_id),
+                    )
+                self._conn.execute("COMMIT")
             except Exception:
                 if self._conn.in_transaction:
                     self._conn.execute("ROLLBACK")
@@ -239,6 +304,7 @@ class LevitationCheckpointStore:
                         (target_version,),
                     )
                     self._conn.execute("UPDATE segment_batches SET retracted = 1 WHERE version > ?", (target_version,))
+                    self._conn.execute("DELETE FROM eddy_holds WHERE version > ?", (target_version,))
 
                 self._conn.execute("COMMIT")
                 ckpt = self._row_to_checkpoint(target_row)
